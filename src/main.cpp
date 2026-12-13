@@ -6,6 +6,8 @@
 #include <Adafruit_SSD1306.h>
 #include "FreeRTOS.h"
 #include "task.h"
+#include "semphr.h"
+#include "timers.h"
 
 #define BUTTON_PIN D1
 
@@ -26,28 +28,11 @@ struct RTCData
 bool is12HourFormat = false;
 QueueHandle_t modeQueue;
 QueueHandle_t rtcQueue;
-QueueHandle_t myQueue;
 
 SemaphoreHandle_t i2cMutex;
 TaskHandle_t displayTaskHandle = NULL;
-
-void myTask(void *pvParameters)
-{
-  while (1)
-  {
-    Serial.println("Hello from FreeRtos!");
-    vTaskDelay(pdMS_TO_TICKS(1000));
-  }
-}
-
-void secondTask(void *pvParameters)
-{
-  while (1)
-  {
-    Serial.println("Hello from Second task!");
-    vTaskDelay(pdMS_TO_TICKS(2000));
-  }
-}
+TimerHandle_t myTimer;
+TaskHandle_t timerTaskHandle = NULL;
 
 void rtcTask(void *pvParameters)
 {
@@ -76,7 +61,7 @@ void displayTask(void *pvParameters)
 {
   RTCData receivedTime = {};
   bool haveTime = false;
-  bool display12Hour = true;
+  bool display12Hour = false;
 
   while (1)
   {
@@ -178,7 +163,7 @@ void buttonTask(void *pvParameters)
       lastDebounceTime = millis();
     }
 
-    if ((lastDebounceTime - millis()) > debounceDelay)
+    if ((millis() - lastDebounceTime) > debounceDelay)
     {
       if (reading != buttonState)
       {
@@ -197,36 +182,33 @@ void buttonTask(void *pvParameters)
   }
 }
 
-void senderTask(void *pvParameters)
+void myTimerCallback(TimerHandle_t xTimer)
 {
-  RTCData currentTime;
+  xTaskNotifyGive(timerTaskHandle);
+}
+
+void timerTask(void *pvParameters)
+{
   while (1)
   {
-    currentTime.hours = 22;
-    currentTime.minutes = 30;
-    currentTime.seconds = 45;
-    xQueueSend(myQueue, &currentTime, portMAX_DELAY);
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    Serial.println("Timer task received notification");
   }
 }
 
-void receiverTask(void *pvParameters)
+void timerControlTask(void *pvParameters)
 {
-  RTCData receivedTime;
+    vTaskDelay(pdMS_TO_TICKS(5000));
 
-  while (1)
-  {
-    xQueueReceive(myQueue, &receivedTime, portMAX_DELAY);
-    Serial.print("Time: ");
+    if (xTimerReset(myTimer, 0) == pdPASS)
+    {
+        Serial.println("Timer reset command accepted!");
+    }
 
-    Serial.print(receivedTime.hours);
-    Serial.print(":");
-
-    Serial.print(receivedTime.minutes);
-    Serial.print(":");
-
-    Serial.println(receivedTime.seconds);
-  }
+    while (1)
+    {
+        vTaskDelay(portMAX_DELAY);
+    }
 }
 
 void setup()
@@ -310,7 +292,6 @@ void setup()
   display.display();
 
   // DateTime now = rtc.now();
-
   // Serial.print("Time: ");
   // Serial.println(now.hour());
   // Serial.print(":");
@@ -331,21 +312,6 @@ void setup()
   // display.display();
   // myQueue = xQueueCreate(5, sizeof(RTCData));
 
-  // xTaskCreate(myTask,   // Task function
-  //             "MyTask", // Task name
-  //             1024,     // Stack size
-  //             NULL,     // Parameters
-  //             3,        // Priority
-  //             NULL      // Task handle
-  // );
-  // xTaskCreate(secondTask,   // Task function
-  //             "SecondTask", // Task name
-  //             1024,         // Stack size
-  //             NULL,         // Parameters
-  //             1,            // Priority
-  //             NULL          // Task handle
-  // );
-
   i2cMutex = xSemaphoreCreateMutex();
 
   if (i2cMutex == NULL)
@@ -355,13 +321,29 @@ void setup()
       ;
   }
 
-  xTaskCreate(rtcTask, "RTC Task", 1024, NULL, 2, NULL);
+  xTaskCreate(timerTask, "Timer Task", 1024, NULL, 1, &timerTaskHandle);
 
   xTaskCreate(displayTask, "Display Task", 1024, NULL, 1, &displayTaskHandle);
+
+  xTaskCreate(rtcTask, "RTC Task", 1024, NULL, 2, NULL);
+
   xTaskCreate(buttonTask, "Button Task", 1024, NULL, 1, NULL);
 
-  // xTaskCreate(senderTask, "Sender", 1024, NULL, 1, NULL);
-  // xTaskCreate(receiverTask, "Receiver", 1024, NULL, 1, NULL);
+  xTaskCreate(timerControlTask, "Timer Control", 1024, NULL, 1, NULL);
+
+  myTimer = xTimerCreate("MyTimer", pdMS_TO_TICKS(3000), pdFALSE, 0, myTimerCallback);
+
+  if (myTimer == NULL)
+  {
+    Serial.println("Timer creation failed!");
+    while (1)
+      ;
+  }
+
+  if (xTimerStart(myTimer, 0) != pdPASS)
+  {
+    Serial.println("Timer start failed!");
+  }
 
   Serial.println("FreeRTOS headers found!");
 }

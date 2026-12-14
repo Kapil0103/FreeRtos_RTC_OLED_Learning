@@ -34,6 +34,14 @@ TaskHandle_t displayTaskHandle = NULL;
 TimerHandle_t myTimer;
 TaskHandle_t timerTaskHandle = NULL;
 
+TimerHandle_t inactivityTimer;
+
+#define INACTIVITY_TIMEOUT pdMS_TO_TICKS(5000)
+bool displaySleeping = false;
+#define EVT_RTC_UPDATE (1UL << 0)
+#define EVT_BUTTON_PRESS (1UL << 1)
+#define EVT_INACTIVITY (1UL << 2)
+
 void rtcTask(void *pvParameters)
 {
   while (1)
@@ -50,7 +58,7 @@ void rtcTask(void *pvParameters)
       currentTime.seconds = now.second();
 
       xQueueOverwrite(rtcQueue, &currentTime);
-      xTaskNotifyGive(displayTaskHandle);
+      xTaskNotify(displayTaskHandle, EVT_RTC_UPDATE, eSetBits);
     }
 
     vTaskDelay(pdMS_TO_TICKS(1000));
@@ -65,17 +73,50 @@ void displayTask(void *pvParameters)
 
   while (1)
   {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    // 1. Wait for new RTC data
-    if (xQueueReceive(rtcQueue, &receivedTime, 0) == pdTRUE)
+    uint32_t events = 0;
+    xTaskNotifyWait(0, 0xFFFFFFFFUL, &events, portMAX_DELAY);
+    if (events & EVT_INACTIVITY)
     {
-
-      haveTime = true;
+      if (!displaySleeping)
+      {
+        displaySleeping = true;
+        if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE)
+        {
+          display.ssd1306_command(SSD1306_DISPLAYOFF);
+          xSemaphoreGive(i2cMutex);
+        }
+        Serial.println("OLED entered deepSleep");
+      }
     }
-    // 2. Check whether display mode changed
-    xQueueReceive(modeQueue, &display12Hour, 0);
 
-    if (!haveTime)
+    if (events & EVT_BUTTON_PRESS)
+    {
+      if (displaySleeping)
+      {
+        if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE)
+        {
+          display.ssd1306_command(SSD1306_DISPLAYON);
+          xSemaphoreGive(i2cMutex);
+        }
+        displaySleeping = false;
+        Serial.println("OLED woke up");
+      }
+    }
+    if (events & EVT_RTC_UPDATE)
+    { // 1. Wait for new RTC data
+      if (xQueueReceive(rtcQueue, &receivedTime, 0) == pdTRUE)
+      {
+
+        haveTime = true;
+      }
+    }
+
+    if (events & EVT_BUTTON_PRESS)
+    { // 2. Check whether display mode changed
+      xQueueReceive(modeQueue, &display12Hour, 0);
+    }
+
+    if (!haveTime || displaySleeping)
     {
       continue;
     }
@@ -173,7 +214,16 @@ void buttonTask(void *pvParameters)
           is12HourFormat = !is12HourFormat;
 
           xQueueOverwrite(modeQueue, &is12HourFormat);
-          xTaskNotifyGive(displayTaskHandle);
+          xTaskNotify(displayTaskHandle, EVT_BUTTON_PRESS, eSetBits);
+
+          if (xTimerReset(inactivityTimer, 0) == pdPASS)
+          {
+            Serial.println("Inactivity timer reset!");
+          }
+          else
+          {
+            Serial.println("Timer reset command failed!");
+          }
         }
       }
     }
@@ -198,17 +248,22 @@ void timerTask(void *pvParameters)
 
 void timerControlTask(void *pvParameters)
 {
-    vTaskDelay(pdMS_TO_TICKS(5000));
+  vTaskDelay(pdMS_TO_TICKS(5000));
 
-    if (xTimerReset(myTimer, 0) == pdPASS)
-    {
-        Serial.println("Timer reset command accepted!");
-    }
+  if (xTimerReset(myTimer, 0) == pdPASS)
+  {
+    Serial.println("Timer reset command accepted!");
+  }
 
-    while (1)
-    {
-        vTaskDelay(portMAX_DELAY);
-    }
+  while (1)
+  {
+    vTaskDelay(portMAX_DELAY);
+  }
+}
+
+void inactivityTimerCallback(TimerHandle_t xTimer)
+{
+  xTaskNotify(displayTaskHandle, EVT_INACTIVITY, eSetBits);
 }
 
 void setup()
@@ -319,6 +374,20 @@ void setup()
     Serial.println("Mutex creation failed!");
     while (1)
       ;
+  }
+
+  inactivityTimer = xTimerCreate("InactivityTimer", INACTIVITY_TIMEOUT, pdFALSE, 0, inactivityTimerCallback);
+
+  if (inactivityTimer == NULL)
+  {
+    Serial.println("Inactivity timer creation failed!");
+    while (1)
+      ;
+  }
+
+  if (xTimerStart(inactivityTimer, 0) != pdPASS)
+  {
+    Serial.println("Inactivity timer start failed!");
   }
 
   xTaskCreate(timerTask, "Timer Task", 1024, NULL, 1, &timerTaskHandle);
